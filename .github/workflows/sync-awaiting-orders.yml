@@ -1,0 +1,31 @@
+name: ERP-同步Ozon待备货订单
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_note:
+        description: '同步批次备注（可选）'
+        required: false
+        default: '日常采购同步'
+
+jobs:
+  sync-orders:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Java 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: 执行同步任务
+        env:
+          OZON_STORES_JSON: ${{ secrets.OZON_STORES_JSON }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: mvn compile exec:java
