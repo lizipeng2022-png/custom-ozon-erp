@@ -25,7 +25,7 @@ public class OzonApiClient {
 
     public List<OrderItemRecord> fetchAwaitingPackagingPostings(StoreConfig store, String syncBatchTime) throws Exception {
         List<OrderItemRecord> records = new ArrayList<>();
-        int limit = 1000;
+        int limit = 100; // Ozon v4 接口规定 limit 范围为 (0, 100]
         String cursor = "";
         boolean hasMore = true;
 
