@@ -42,19 +42,20 @@ public class MainApp {
         System.out.println("本月已登记历史货件总数: " + existingPostings.size());
 
         List<OrderItemRecord> allNewPostings = new ArrayList<>();
-        for (StoreConfig store : stores) {
-            System.out.println("正在拉取店铺: " + store.name);
-            List<OrderItemRecord> fetched = ozonClient.fetchAwaitingPackagingPostings(store, syncDateTime);
-
-            List<OrderItemRecord> newOnes = fetched.stream()
-                    .filter(item -> !existingPostings.contains(item.postingNumber))
-                    .toList();
-
-            System.out.printf("店铺 [%s] 待备货货件总数: %d，其中新增未登记: %d%n",
-                    store.name, fetched.size(), newOnes.size());
-
-            allNewPostings.addAll(newOnes);
-        }
+       for (StoreConfig store : stores) {
+    try {
+        System.out.println("正在拉取店铺: " + store.name);
+        List<OrderItemRecord> fetched = ozonClient.fetchAwaitingPackagingPostings(store, syncDateTime);
+        List<OrderItemRecord> newOnes = fetched.stream()
+                .filter(item -> existingPostings.add(item.postingNumber))
+                .toList();
+        System.out.printf("店铺 [%s] 待备货货件总数: %d，其中新增未登记: %d%n",
+                store.name, fetched.size(), newOnes.size());
+        allNewPostings.addAll(newOnes);
+    } catch (Exception e) {
+        System.err.printf("❌ 店铺 [%s] 同步异常（已跳过并继续其余店铺）: %s%n", store.name, e.getMessage());
+    }
+}
 
         if (allNewPostings.isEmpty()) {
             System.out.println("本次同步没有新增的等待备货订单。");
