@@ -21,7 +21,7 @@ public class OzonApiClient {
     private final HttpClient httpClient = HttpClient.newHttpClient();
     private final ObjectMapper mapper = new ObjectMapper();
 
-    public List<OrderItemRecord> fetchAwaitingPackagingItems(StoreConfig store, String syncBatchTime) throws Exception {
+    public List<OrderItemRecord> fetchAwaitingPackagingPostings(StoreConfig store, String syncBatchTime) throws Exception {
         List<OrderItemRecord> records = new ArrayList<>();
         int limit = 1000;
         int offset = 0;
@@ -67,25 +67,25 @@ public class OzonApiClient {
                 String postingNumber = posting.path("posting_number").asText();
                 String inProcessAt = formatUtcToBeijing(posting.path("in_process_at").asText());
                 String shipmentDate = formatUtcToBeijing(posting.path("shipment_date").asText());
-                String warehouseName = posting.path("delivery_method").path("warehouse").asText("");
-                String deliveryMethod = posting.path("delivery_method").path("name").asText("");
 
+                List<String> productLines = new ArrayList<>();
+                int totalQty = 0;
                 for (JsonNode prod : posting.path("products")) {
-                    OrderItemRecord item = new OrderItemRecord();
-                    item.syncBatchTime = syncBatchTime;
-                    item.storeName = store.name;
-                    item.postingNumber = postingNumber;
-                    item.offerId = prod.path("offer_id").asText();
-                    item.quantity = prod.path("quantity").asInt(1);
-                    item.shipmentDate = shipmentDate;
-                    item.inProcessAt = inProcessAt;
-                    item.warehouseName = warehouseName;
-                    item.deliveryMethod = deliveryMethod;
-                    item.price = prod.path("price").asText("");
-                    item.sku = prod.path("sku").asText("");
-                    item.productName = prod.path("name").asText("");
-                    records.add(item);
+                    String offerId = prod.path("offer_id").asText();
+                    int qty = prod.path("quantity").asInt(1);
+                    totalQty += qty;
+                    productLines.add(qty + "个 " + offerId);
                 }
+
+                OrderItemRecord item = new OrderItemRecord();
+                item.syncBatchTime = syncBatchTime;
+                item.storeName = store.name;
+                item.postingNumber = postingNumber;
+                item.offerId = String.join("\n", productLines);
+                item.quantity = totalQty;
+                item.inProcessAt = inProcessAt;
+                item.shipmentDate = shipmentDate;
+                records.add(item);
             }
 
             hasNext = result.path("has_next").asBoolean(false);
