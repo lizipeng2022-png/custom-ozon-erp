@@ -147,7 +147,7 @@ public class GoogleSheetsRepository {
                     item.offerId,
                     "",
                     "",
-                    item.syncBatchTime,
+                    item.inProcessAt,
                     item.storeName
             ));
         }
