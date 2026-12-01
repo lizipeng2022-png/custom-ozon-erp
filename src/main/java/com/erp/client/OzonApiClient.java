@@ -10,6 +10,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
@@ -18,6 +19,7 @@ import java.util.*;
 public class OzonApiClient {
 
     private static final String FBS_UNFULFILLED_V4_URL = "https://api-seller.ozon.ru/v4/posting/fbs/unfulfilled/list";
+    private static final ZoneId BEIJING_ZONE = ZoneId.of("Asia/Shanghai");
     private final HttpClient httpClient = HttpClient.newHttpClient();
     private final ObjectMapper mapper = new ObjectMapper();
 
@@ -27,8 +29,13 @@ public class OzonApiClient {
         String cursor = "";
         boolean hasMore = true;
 
-        String cutoffFrom = Instant.now().minus(30, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS).toString();
-        String cutoffTo = Instant.now().plus(30, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS).toString();
+        LocalDate todayBeijing = LocalDate.now(BEIJING_ZONE);
+        LocalDate yesterdayBeijing = todayBeijing.minusDays(1);
+
+        String cutoffFrom = Instant.now().minus(7, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS).toString();
+        String cutoffTo = Instant.now().plus(20, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS).toString();
+
+        int skippedOlderCount = 0;
 
         while (hasMore) {
             Map<String, Object> filter = new HashMap<>();
@@ -49,19 +56,21 @@ public class OzonApiClient {
             payload.put("cursor", cursor);
             payload.put("with", with);
 
+            String requestBody = mapper.writeValueAsString(payload);
+
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(FBS_UNFULFILLED_V4_URL))
                     .header("Client-Id", store.clientId.trim())
                     .header("Api-Key", store.apiKey.trim())
                     .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(payload)))
+                    .POST(HttpRequest.BodyPublishers.ofString(requestBody))
                     .build();
 
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
                 throw new RuntimeException(String.format(
-                        "店铺 [%s] API 请求异常 (HTTP %d): %s",
-                        store.name, response.statusCode(), response.body()
+                        "店铺 [%s] API 请求异常 (HTTP %d) | 请求体: %s | 响应体: %s",
+                        store.name, response.statusCode(), requestBody, response.body()
                 ));
             }
 
@@ -74,7 +83,14 @@ public class OzonApiClient {
                 for (JsonNode posting : postings) {
                     batchCount++;
                     String postingNumber = posting.path("posting_number").asText();
-                    String inProcessAt = formatUtcToBeijing(posting.path("in_process_at").asText());
+                    String inProcessAtRaw = posting.path("in_process_at").asText();
+
+                    if (!isTodayOrYesterdayBeijing(inProcessAtRaw, todayBeijing, yesterdayBeijing)) {
+                        skippedOlderCount++;
+                        continue;
+                    }
+
+                    String inProcessAt = formatUtcToBeijing(inProcessAtRaw);
                     String shipmentDate = formatUtcToBeijing(posting.path("shipment_date").asText());
 
                     List<String> productLines = new ArrayList<>();
@@ -108,14 +124,27 @@ public class OzonApiClient {
                 hasMore = false;
             }
         }
+
+        System.out.printf("店铺 [%s] 过滤掉非 T/T-1 日接收的订单数: %d，保留 T/T-1 日订单数: %d%n",
+                store.name, skippedOlderCount, records.size());
         return records;
+    }
+
+    private boolean isTodayOrYesterdayBeijing(String isoTime, LocalDate todayBeijing, LocalDate yesterdayBeijing) {
+        if (isoTime == null || isoTime.isBlank()) return false;
+        try {
+            LocalDate orderDateBeijing = Instant.parse(isoTime).atZone(BEIJING_ZONE).toLocalDate();
+            return orderDateBeijing.equals(todayBeijing) || orderDateBeijing.equals(yesterdayBeijing);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private String formatUtcToBeijing(String isoTime) {
         if (isoTime == null || isoTime.isBlank()) return "";
         try {
             return Instant.parse(isoTime)
-                    .atZone(ZoneId.of("Asia/Shanghai"))
+                    .atZone(BEIJING_ZONE)
                     .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
         } catch (Exception e) {
             return isoTime;
