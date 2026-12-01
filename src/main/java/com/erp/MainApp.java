@@ -18,45 +18,51 @@ public class MainApp {
 
     public static void main(String[] args) throws Exception {
         String storesJson = getEnvOrThrow("OZON_STORES_JSON");
-        String sheetId = getEnvOrThrow("GOOGLE_SHEET_ID");
         String googleCredsJson = getEnvOrThrow("GOOGLE_CREDENTIALS_JSON");
+        String driveFolderId = System.getenv("GOOGLE_DRIVE_FOLDER_ID");
+
+        ZonedDateTime nowBeijing = ZonedDateTime.now(ZoneId.of("Asia/Shanghai"));
+        String monthTableName = nowBeijing.format(DateTimeFormatter.ofPattern("yyyyMM"));
+        String daySheetName = nowBeijing.format(DateTimeFormatter.ofPattern("d"));
+        String syncDateTime = nowBeijing.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+
+        System.out.printf("当前同步目标 -> 月份表: [%s], 日表格: [%s], 同步时间: [%s]%n",
+                monthTableName, daySheetName, syncDateTime);
 
         ObjectMapper mapper = new ObjectMapper();
         List<StoreConfig> stores = mapper.readValue(storesJson, new TypeReference<>() {});
 
         OzonApiClient ozonClient = new OzonApiClient();
-        GoogleSheetsRepository sheetsRepo = new GoogleSheetsRepository(sheetId, googleCredsJson);
+        GoogleSheetsRepository sheetsRepo = new GoogleSheetsRepository(googleCredsJson);
 
-        sheetsRepo.ensureHeaders();
-        Set<String> existingPostings = sheetsRepo.getExistingPostingNumbers();
-        System.out.println("已读取历史货件编号数量: " + existingPostings.size());
+        String monthlySpreadsheetId = sheetsRepo.findMonthlySpreadsheetId(monthTableName, driveFolderId);
+        sheetsRepo.ensureDailySheetExists(monthlySpreadsheetId, daySheetName);
 
-        String syncBatchTime = ZonedDateTime.now(ZoneId.of("Asia/Shanghai"))
-                .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+        Set<String> existingPostings = sheetsRepo.getAllMonthlyExistingPostings(monthlySpreadsheetId);
+        System.out.println("本月已登记历史货件总数: " + existingPostings.size());
 
-        List<OrderItemRecord> allNewItems = new ArrayList<>();
-
+        List<OrderItemRecord> allNewPostings = new ArrayList<>();
         for (StoreConfig store : stores) {
-            System.out.println("开始同步店铺: " + store.name);
-            List<OrderItemRecord> fetchedItems = ozonClient.fetchAwaitingPackagingItems(store, syncBatchTime);
+            System.out.println("正在拉取店铺: " + store.name);
+            List<OrderItemRecord> fetched = ozonClient.fetchAwaitingPackagingPostings(store, syncDateTime);
 
-            List<OrderItemRecord> newItems = fetchedItems.stream()
+            List<OrderItemRecord> newOnes = fetched.stream()
                     .filter(item -> !existingPostings.contains(item.postingNumber))
                     .toList();
 
-            System.out.printf("店铺 [%s] 待备货商品行总数: %d，其中新增未登记: %d%n",
-                    store.name, fetchedItems.size(), newItems.size());
+            System.out.printf("店铺 [%s] 待备货货件总数: %d，其中新增未登记: %d%n",
+                    store.name, fetched.size(), newOnes.size());
 
-            allNewItems.addAll(newItems);
+            allNewPostings.addAll(newOnes);
         }
 
-        if (allNewItems.isEmpty()) {
-            System.out.println("本次同步无新增待备货订单，结束运行。");
+        if (allNewPostings.isEmpty()) {
+            System.out.println("本次同步没有新增的等待备货订单。");
             return;
         }
 
-        sheetsRepo.saveNewOrderItems(allNewItems, syncBatchTime);
-        System.out.println("同步完成！共写入新增商品明细行: " + allNewItems.size());
+        sheetsRepo.saveDailyOrderDetails(monthlySpreadsheetId, daySheetName, allNewPostings);
+        System.out.println("同步完成！已写入日工作表 [" + daySheetName + "] 新增货件数: " + allNewPostings.size());
     }
 
     private static String getEnvOrThrow(String key) {
