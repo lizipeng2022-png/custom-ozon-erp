@@ -25,7 +25,7 @@ public class OzonApiClient {
 
     public List<OrderItemRecord> fetchAwaitingPackagingPostings(StoreConfig store, String syncBatchTime) throws Exception {
         List<OrderItemRecord> records = new ArrayList<>();
-        int limit = 100; // Ozon v4 接口规定 limit 范围为 (0, 100]
+        int limit = 100;
         String cursor = "";
         boolean hasMore = true;
 
@@ -93,23 +93,27 @@ public class OzonApiClient {
                     String inProcessAt = formatUtcToBeijing(inProcessAtRaw);
                     String shipmentDate = formatUtcToBeijing(posting.path("shipment_date").asText());
 
-                    List<String> productLines = new ArrayList<>();
+                    List<String> productDisplayLines = new ArrayList<>();
+                    List<OrderItemRecord.ProductLine> structuredLines = new ArrayList<>();
                     int totalQty = 0;
+
                     for (JsonNode prod : posting.path("products")) {
-                        String offerId = prod.path("offer_id").asText();
+                        String offerId = prod.path("offer_id").asText().trim();
                         int qty = prod.path("quantity").asInt(1);
                         totalQty += qty;
-                        productLines.add(qty + "个 " + offerId);
+                        productDisplayLines.add(qty + "个 " + offerId);
+                        structuredLines.add(new OrderItemRecord.ProductLine(offerId, qty));
                     }
 
                     OrderItemRecord item = new OrderItemRecord();
                     item.syncBatchTime = syncBatchTime;
                     item.storeName = store.name;
                     item.postingNumber = postingNumber;
-                    item.offerId = String.join("\n", productLines);
+                    item.offerId = String.join("\n", productDisplayLines);
                     item.quantity = totalQty;
                     item.inProcessAt = inProcessAt;
                     item.shipmentDate = shipmentDate;
+                    item.productLines = structuredLines;
                     records.add(item);
                 }
             }
