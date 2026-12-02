@@ -1,0 +1,31 @@
+name: Generate Daily Profit Report
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: '目标订单日期 (8位数字，例如 20261201)'
+        required: true
+        type: string
+
+jobs:
+  generate-profit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Run Profit Report Generator
+        env:
+          TARGET_DATE: ${{ github.event.inputs.target_date }}
+          OZON_STORES_JSON: ${{ secrets.OZON_STORES_JSON }}
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
+        run: mvn -B compile exec:java -Dexec.mainClass="com.erp.ProfitMainApp"
