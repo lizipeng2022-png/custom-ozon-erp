@@ -5,6 +5,7 @@ import com.erp.model.StoreConfig;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -32,7 +33,7 @@ public class OzonApiClient {
         LocalDate todayBeijing = LocalDate.now(BEIJING_ZONE);
         LocalDate yesterdayBeijing = todayBeijing.minusDays(1);
 
-        String cutoffFrom = Instant.now().minus(7, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS).toString();
+        String cutoffFrom = Instant.now().minus(5, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS).toString();
         String cutoffTo = Instant.now().plus(20, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS).toString();
 
         int skippedOlderCount = 0;
@@ -152,6 +153,148 @@ public class OzonApiClient {
                     .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
         } catch (Exception e) {
             return isoTime;
+        }
+    }
+
+    // ================= 利润表生成专用接口扩展 =================
+
+    public static class PostingStatusInfo {
+        public String status;
+        public String substatus;
+        public String deliveredAt;
+    }
+
+    public static class FinanceOperationItem {
+        public String operationDate;
+        public String operationType;
+        public String operationTypeName;
+        public BigDecimal accrualsForSale;
+        public BigDecimal saleCommission;
+        public BigDecimal deliveryCharge;
+        public BigDecimal returnDeliveryCharge;
+        public BigDecimal amount;
+        public String currencyCode;
+        public List<ServiceFeeItem> services = new ArrayList<>();
+    }
+
+    public static class ServiceFeeItem {
+        public String name;
+        public BigDecimal price;
+    }
+
+    public PostingStatusInfo fetchPostingStatus(StoreConfig store, String postingNumber) throws Exception {
+        String url = "https://api-seller.ozon.ru/v3/posting/fbs/get";
+        Map<String, Object> with = new HashMap<>();
+        with.put("analytics_data", false);
+        with.put("barcodes", false);
+        with.put("financial_data", false);
+
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("posting_number", postingNumber);
+        payload.put("with", with);
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .header("Client-Id", store.clientId.trim())
+                .header("Api-Key", store.apiKey.trim())
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(payload)))
+                .build();
+
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        PostingStatusInfo info = new PostingStatusInfo();
+        if (response.statusCode() != 200) {
+            info.status = "unknown(HTTP " + response.statusCode() + ")";
+            return info;
+        }
+        JsonNode result = mapper.readTree(response.body()).path("result");
+        info.status = result.path("status").asText("unknown");
+        info.substatus = result.path("substatus").asText("");
+        info.deliveredAt = formatUtcToBeijing(result.path("delivering_date").asText(""));
+        return info;
+    }
+
+    public List<FinanceOperationItem> fetchFinanceTransactionsByPosting(StoreConfig store, String postingNumber) throws Exception {
+        String url = "https://api-seller.ozon.ru/v3/finance/transaction/list";
+        List<FinanceOperationItem> operations = new ArrayList<>();
+        int page = 1;
+        int pageSize = 1000;
+
+        while (true) {
+            Map<String, Object> filter = new HashMap<>();
+            filter.put("posting_number", postingNumber);
+            filter.put("transaction_type", "all");
+
+            Map<String, Object> payload = new HashMap<>();
+            payload.put("filter", filter);
+            payload.put("page", page);
+            payload.put("page_size", pageSize);
+
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .header("Client-Id", store.clientId.trim())
+                    .header("Api-Key", store.apiKey.trim())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(payload)))
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                throw new RuntimeException(String.format(
+                        "店铺 [%s] 查询货件 [%s] 财务明细异常 (HTTP %d): %s",
+                        store.name, postingNumber, response.statusCode(), response.body()
+                ));
+            }
+
+            JsonNode result = mapper.readTree(response.body()).path("result");
+            JsonNode opsNode = result.path("operations");
+            if (!opsNode.isArray() || opsNode.isEmpty()) {
+                break;
+            }
+
+            for (JsonNode op : opsNode) {
+                FinanceOperationItem item = new FinanceOperationItem();
+                item.operationDate = formatUtcToBeijing(op.path("operation_date").asText(""));
+                item.operationType = op.path("operation_type").asText("");
+                item.operationTypeName = op.path("operation_type_name").asText("");
+                item.accrualsForSale = decimalOrZero(op.path("accruals_for_sale"));
+                item.saleCommission = decimalOrZero(op.path("sale_commission"));
+                item.deliveryCharge = decimalOrZero(op.path("delivery_charge"));
+                item.returnDeliveryCharge = decimalOrZero(op.path("return_delivery_charge"));
+                item.amount = decimalOrZero(op.path("amount"));
+                item.currencyCode = op.path("currency_code").asText("CNY");
+
+                JsonNode servicesNode = op.path("services");
+                if (servicesNode.isArray()) {
+                    for (JsonNode srv : servicesNode) {
+                        ServiceFeeItem fee = new ServiceFeeItem();
+                        fee.name = srv.path("name").asText("其他平台服务费");
+                        fee.price = decimalOrZero(srv.path("price"));
+                        if (fee.price.compareTo(BigDecimal.ZERO) != 0) {
+                            item.services.add(fee);
+                        }
+                    }
+                }
+                operations.add(item);
+            }
+
+            int pageCount = result.path("page_count").asInt(1);
+            if (page >= pageCount) {
+                break;
+            }
+            page++;
+        }
+        return operations;
+    }
+
+    private BigDecimal decimalOrZero(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return BigDecimal.ZERO;
+        }
+        try {
+            return new BigDecimal(node.asText("0"));
+        } catch (Exception e) {
+            return BigDecimal.ZERO;
         }
     }
 }
