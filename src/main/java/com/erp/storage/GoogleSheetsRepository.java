@@ -211,6 +211,12 @@ public class GoogleSheetsRepository {
     }
 
     public void saveDailyOrderDetails(String spreadsheetId, String daySheetName, List<OrderItemRecord> records) throws Exception {
+        // 仅对当次同步批次内的新订单按主货号升序排序（各批次独立追加，不打乱历史已写入批次）
+        List<OrderItemRecord> sortedRecords = new ArrayList<>(records);
+        sortedRecords.sort(Comparator
+                .comparing((OrderItemRecord r) -> extractPrimaryOfferId(r), String.CASE_INSENSITIVE_ORDER)
+                .thenComparing(r -> r.inProcessAt == null ? "" : r.inProcessAt));
+
         String existingRange = "'" + daySheetName + "'!A2:A";
         ValueRange existingSeq = sheetsService.spreadsheets().values()
                 .get(spreadsheetId, existingRange)
@@ -222,7 +228,7 @@ public class GoogleSheetsRepository {
         }
 
         List<List<Object>> rows = new ArrayList<>();
-        for (OrderItemRecord item : records) {
+        for (OrderItemRecord item : sortedRecords) {
             rows.add(Arrays.asList(
                     nextSeq++,
                     item.postingNumber,
@@ -240,5 +246,15 @@ public class GoogleSheetsRepository {
                 .setValueInputOption("USER_ENTERED")
                 .setInsertDataOption("INSERT_ROWS")
                 .execute();
+    }
+
+    private String extractPrimaryOfferId(OrderItemRecord record) {
+        if (record.productLines != null && !record.productLines.isEmpty() && record.productLines.get(0).offerId != null) {
+            return record.productLines.get(0).offerId.trim();
+        }
+        if (record.offerId != null) {
+            return record.offerId.replaceFirst("^\\d+个\\s*", "").trim();
+        }
+        return "";
     }
 }
