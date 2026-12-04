@@ -16,137 +16,152 @@ import java.util.*;
 
 public class MainApp {
 
-    private static final String DEFAULT_COST_SHEET_NAME = "Ozon商品采购成本主表";
+    private static final ZoneId BEIJING_ZONE = ZoneId.of("Asia/Shanghai");
 
-    public static void main(String[] args) throws Exception {
-        String storesJson = getEnvOrThrow("OZON_STORES_JSON");
-        String googleCredsJson = getEnvOrThrow("GOOGLE_CREDENTIALS_JSON");
-        String driveFolderId = System.getenv("GOOGLE_DRIVE_FOLDER_ID");
-        String explicitCostSheetId = System.getenv("GOOGLE_COST_SHEET_ID");
-
-        ZonedDateTime nowBeijing = ZonedDateTime.now(ZoneId.of("Asia/Shanghai"));
-        String monthTableName = nowBeijing.format(DateTimeFormatter.ofPattern("yyyyMM"));
-        String daySheetName = nowBeijing.format(DateTimeFormatter.ofPattern("d"));
-        String syncDateTime = nowBeijing.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
-
-        System.out.printf("当前同步目标 -> 月份表: [%s], 日表格: [%s], 同步时间: [%s]%n",
-                monthTableName, daySheetName, syncDateTime);
-
-        ObjectMapper mapper = new ObjectMapper();
-        List<StoreConfig> stores = mapper.readValue(storesJson, new TypeReference<>() {});
-
-        OzonApiClient ozonClient = new OzonApiClient();
-        GoogleSheetsRepository sheetsRepo = new GoogleSheetsRepository(googleCredsJson);
-
-        Map<String, CostEntry> costMap = sheetsRepo.loadCostMapping(DEFAULT_COST_SHEET_NAME, explicitCostSheetId);
-
-        String monthlySpreadsheetId = sheetsRepo.findMonthlySpreadsheetId(monthTableName, driveFolderId);
-        sheetsRepo.ensureDailySheetExists(monthlySpreadsheetId, daySheetName);
-
-        Set<String> existingPostings = sheetsRepo.getAllMonthlyExistingPostings(monthlySpreadsheetId);
-        System.out.println("本月已登记历史货件总数: " + existingPostings.size());
-
-        List<OrderItemRecord> allNewPostings = new ArrayList<>();
-        Set<String> missingCostOfferIds = new TreeSet<>();
-
-        for (StoreConfig store : stores) {
-            try {
-                System.out.println("正在拉取店铺: " + store.name);
-                List<OrderItemRecord> fetched = ozonClient.fetchAwaitingPackagingPostings(store, syncDateTime);
-
-                List<OrderItemRecord> newOnes = new ArrayList<>();
-                for (OrderItemRecord item : fetched) {
-                    if (existingPostings.add(item.postingNumber)) {
-                        enrichWithCost(item, costMap, missingCostOfferIds);
-                        newOnes.add(item);
-                    }
-                }
-
-                System.out.printf("店铺 [%s] 待备货货件总数: %d，其中新增未登记: %d%n",
-                        store.name, fetched.size(), newOnes.size());
-
-                allNewPostings.addAll(newOnes);
-            } catch (Exception e) {
-                System.err.printf("❌ 店铺 [%s] 同步异常（已跳过并继续其余店铺）: %s%n", store.name, e.getMessage());
+    public static void main(String[] args) {
+        try {
+            String storesJson = getRequiredEnv("OZON_STORES_JSON");
+            String googleCredsJson = getRequiredEnv("GOOGLE_CREDENTIALS_JSON");
+            String folderId = System.getenv("GOOGLE_DRIVE_FOLDER_ID");
+            String costSheetName = System.getenv("COST_SHEET_NAME");
+            if (costSheetName == null || costSheetName.isBlank()) {
+                costSheetName = "Ozon商品采购成本主表";
             }
-        }
+            String costSheetId = System.getenv("COST_SHEET_ID");
 
-        if (!missingCostOfferIds.isEmpty()) {
-            System.out.println("⚠️ 以下新货号在《" + DEFAULT_COST_SHEET_NAME + "》中未找到价格规则，成本列已留空，请及时补充:");
-            missingCostOfferIds.forEach(id -> System.out.println("   - " + id));
-        }
+            ObjectMapper mapper = new ObjectMapper();
+            List<StoreConfig> stores = mapper.readValue(storesJson, new TypeReference<List<StoreConfig>>() {});
+            if (stores == null || stores.isEmpty()) {
+                throw new IllegalArgumentException("OZON_STORES_JSON 未配置任何店铺信息");
+            }
 
-        if (allNewPostings.isEmpty()) {
-            System.out.println("本次同步没有新增的等待备货订单。");
-            return;
-        }
+            ZonedDateTime nowBeijing = ZonedDateTime.now(BEIJING_ZONE);
+            String syncBatchTime = nowBeijing.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+            String monthTableName = "采购表_" + nowBeijing.format(DateTimeFormatter.ofPattern("yyyyMM"));
+            String daySheetName = String.valueOf(nowBeijing.getDayOfMonth());
 
-        sheetsRepo.saveDailyOrderDetails(monthlySpreadsheetId, daySheetName, allNewPostings);
-        System.out.println("✅ 同步完成！已写入日工作表 [" + daySheetName + "] 新增货件数: " + allNewPostings.size());
+            System.out.printf("开始执行同步任务 | 北京时间: %s | 目标采购表: %s | 工作表: %s%n",
+                    syncBatchTime, monthTableName, daySheetName);
+
+            OzonApiClient ozonClient = new OzonApiClient();
+            GoogleSheetsRepository sheetsRepo = new GoogleSheetsRepository(googleCredsJson);
+
+            Map<String, CostEntry> costMap = sheetsRepo.loadCostMapping(costSheetName, costSheetId);
+
+            String spreadsheetId = sheetsRepo.findMonthlySpreadsheetId(monthTableName, folderId);
+            sheetsRepo.ensureDailySheetExists(spreadsheetId, daySheetName);
+
+            Set<String> existingPostings = sheetsRepo.getAllMonthlyExistingPostings(spreadsheetId);
+            System.out.println("本月采购表已存在货件数（跨全月工作表去重基准）: " + existingPostings.size());
+
+            List<OrderItemRecord> allNewRecords = new ArrayList<>();
+            int successStoreCount = 0;
+            List<String> failedStores = new ArrayList<>();
+
+            for (StoreConfig store : stores) {
+                try {
+                    List<OrderItemRecord> storeRecords = ozonClient.fetchAwaitingPackagingPostings(store, syncBatchTime);
+                    System.out.printf("店铺 [%s] 拉取到 T/T-1 日待备货货件数: %d%n", store.name, storeRecords.size());
+
+                    for (OrderItemRecord r : storeRecords) {
+                        if (!existingPostings.contains(r.postingNumber)) {
+                            fillCostAndChannel(r, costMap);
+                            allNewRecords.add(r);
+                            existingPostings.add(r.postingNumber);
+                        }
+                    }
+                    successStoreCount++;
+                } catch (Exception storeEx) {
+                    failedStores.add(store.name + " (" + storeEx.getMessage() + ")");
+                    System.err.printf("❌ 店铺 [%s] 同步异常（已跳过并继续其余店铺）: %s%n", store.name, storeEx.getMessage());
+                }
+            }
+
+            if (!allNewRecords.isEmpty()) {
+                sheetsRepo.saveDailyOrderDetails(spreadsheetId, daySheetName, allNewRecords);
+                System.out.println("✅ 成功写入新增订单行数: " + allNewRecords.size());
+            } else {
+                System.out.println("本次无新增待备货订单需要写入（可能均已存在或暂无新单）。");
+            }
+
+            if (successStoreCount == 0 && !failedStores.isEmpty()) {
+                throw new RuntimeException("所有店铺均同步失败，请检查 API 凭证！失败明细: " + String.join(" ; ", failedStores));
+            }
+
+            if (!failedStores.isEmpty()) {
+                System.out.println("⚠️ 本次部分店铺同步失败，请检查对应 Key: " + String.join(" ; ", failedStores));
+            }
+
+        } catch (Exception e) {
+            System.err.println("❌ 任务执行失败: " + e.getMessage());
+            e.printStackTrace();
+            System.exit(1);
+        }
     }
 
-    private static void enrichWithCost(OrderItemRecord item, Map<String, CostEntry> costMap, Set<String> missingCostOfferIds) {
-        if (costMap == null || costMap.isEmpty() || item.productLines == null || item.productLines.isEmpty()) {
+    private static void fillCostAndChannel(OrderItemRecord record, Map<String, CostEntry> costMap) {
+        if (costMap == null || costMap.isEmpty() || record.productLines == null || record.productLines.isEmpty()) {
+            record.purchaseChannel = "";
+            record.totalCost = "";
             return;
         }
 
         Set<String> channels = new LinkedHashSet<>();
         BigDecimal sumCost = BigDecimal.ZERO;
-        boolean allUnitPricesFound = true;
+        boolean allMatched = true;
+        boolean anyMatched = false;
 
-        for (OrderItemRecord.ProductLine line : item.productLines) {
-            CostEntry matched = findBestCostEntry(line.offerId, costMap);
-            if (matched == null) {
-                missingCostOfferIds.add(line.offerId);
-                allUnitPricesFound = false;
-                continue;
-            }
-            if (matched.channel != null && !matched.channel.isBlank()) {
-                channels.add(matched.channel);
-            }
-            if (matched.unitCost != null) {
-                sumCost = sumCost.add(matched.unitCost.multiply(BigDecimal.valueOf(line.quantity)));
+        for (OrderItemRecord.ProductLine line : record.productLines) {
+            CostEntry entry = matchCostEntry(line.offerId, costMap);
+            if (entry != null) {
+                anyMatched = true;
+                if (entry.channel != null && !entry.channel.isBlank()) {
+                    channels.add(entry.channel);
+                }
+                if (entry.unitCost != null) {
+                    sumCost = sumCost.add(entry.unitCost.multiply(BigDecimal.valueOf(line.quantity)));
+                } else {
+                    allMatched = false;
+                }
             } else {
-                allUnitPricesFound = false;
+                allMatched = false;
             }
         }
 
-        item.purchaseChannel = String.join(" / ", channels);
-        if (allUnitPricesFound && sumCost.compareTo(BigDecimal.ZERO) > 0) {
-            item.totalCost = sumCost.stripTrailingZeros().toPlainString();
+        record.purchaseChannel = String.join(" / ", channels);
+        if (anyMatched && allMatched) {
+            record.totalCost = sumCost.stripTrailingZeros().toPlainString();
+        } else {
+            record.totalCost = "";
         }
     }
 
-    private static CostEntry findBestCostEntry(String offerId, Map<String, CostEntry> costMap) {
+    private static CostEntry matchCostEntry(String offerId, Map<String, CostEntry> costMap) {
         if (offerId == null || offerId.isBlank()) return null;
-        String normalized = offerId.trim().toUpperCase(Locale.ROOT);
+        String upper = offerId.trim().toUpperCase(Locale.ROOT);
 
-        CostEntry exact = costMap.get(normalized);
-        if (exact != null) {
-            return exact;
+        if (costMap.containsKey(upper)) {
+            return costMap.get(upper);
         }
 
         CostEntry bestPrefixMatch = null;
-        int longestPrefixLen = -1;
-        for (Map.Entry<String, CostEntry> entry : costMap.entrySet()) {
-            String prefix = entry.getKey();
-            if (normalized.startsWith(prefix) && prefix.length() > longestPrefixLen) {
-                if (normalized.length() > prefix.length()) {
-                    char nextChar = normalized.charAt(prefix.length());
-                    if (nextChar == '-' || nextChar == '_' || nextChar == ' ') {
-                        longestPrefixLen = prefix.length();
-                        bestPrefixMatch = entry.getValue();
-                    }
+        int longestKeyLen = -1;
+        for (Map.Entry<String, CostEntry> e : costMap.entrySet()) {
+            String key = e.getKey();
+            if (upper.startsWith(key + "-") || upper.startsWith(key + "_") || upper.equals(key)) {
+                if (key.length() > longestKeyLen) {
+                    longestKeyLen = key.length();
+                    bestPrefixMatch = e.getValue();
                 }
             }
         }
         return bestPrefixMatch;
     }
 
-    private static String getEnvOrThrow(String key) {
+    private static String getRequiredEnv(String key) {
         String val = System.getenv(key);
         if (val == null || val.isBlank()) {
-            throw new IllegalStateException("未配置环境变量: " + key);
+            throw new IllegalStateException("缺少必要的环境变量: " + key);
         }
         return val;
     }
