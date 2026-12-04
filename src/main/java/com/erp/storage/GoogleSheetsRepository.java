@@ -16,6 +16,9 @@ import com.google.auth.oauth2.GoogleCredentials;
 import java.io.ByteArrayInputStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 public class GoogleSheetsRepository {
@@ -35,6 +38,8 @@ public class GoogleSheetsRepository {
     private static final List<Object> HEADERS = Arrays.asList(
             "编号", "货件编号", "数量及货号", "快递单号", "成本", "日期时间", "所属商店"
     );
+
+    private static final ZoneId BEIJING_ZONE = ZoneId.of("Asia/Shanghai");
 
     private final Drive driveService;
     private final Sheets sheetsService;
@@ -212,20 +217,15 @@ public class GoogleSheetsRepository {
                 .comparing((OrderItemRecord r) -> extractPrimaryOfferId(r), String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(r -> r.inProcessAt == null ? "" : r.inProcessAt));
 
-        String existingRange = "'" + daySheetName + "'!A2:A";
-        ValueRange existingSeq = sheetsService.spreadsheets().values()
-                .get(spreadsheetId, existingRange)
-                .execute();
-
-        int nextSeq = 1;
-        if (existingSeq.getValues() != null && !existingSeq.getValues().isEmpty()) {
-            nextSeq = existingSeq.getValues().size() + 1;
-        }
+        // 时间批次号前缀（北京时间 HH:mm），每批内部从 1 开始递增，例如 09:05-1, 09:05-2
+        String batchTimePrefix = ZonedDateTime.now(BEIJING_ZONE).format(DateTimeFormatter.ofPattern("HH:mm"));
+        int batchSeq = 1;
 
         List<List<Object>> rows = new ArrayList<>();
         for (OrderItemRecord item : sortedRecords) {
+            String formattedSeq = batchTimePrefix + "-" + (batchSeq++);
             rows.add(Arrays.asList(
-                    nextSeq++,
+                    formattedSeq,
                     item.postingNumber,
                     item.offerId,
                     item.purchaseChannel,
