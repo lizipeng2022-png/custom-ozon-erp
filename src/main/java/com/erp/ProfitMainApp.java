@@ -7,7 +7,8 @@ import com.erp.client.OzonApiClient.ServiceFeeItem;
 import com.erp.model.ProfitRowRecord;
 import com.erp.model.StoreConfig;
 import com.erp.storage.GoogleSheetsRepository;
-import com.erp.storage.GoogleSheetsRepository.SourceOrderRow;
+import com.erp.storage.GoogleSheetsRepository.PurchaseOrderMeta;
+import com.erp.storage.GoogleSheetsRepository.ShipmentRow;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -36,18 +37,22 @@ public class ProfitMainApp {
 
     public static void main(String[] args) {
         try {
-            String targetDateRaw = getRequiredEnv("TARGET_DATE").trim(); // 格式: 20261201
+            String targetDateRaw = getRequiredEnv("TARGET_DATE").trim();
             if (!targetDateRaw.matches("\\d{8}")) {
                 throw new IllegalArgumentException("TARGET_DATE 格式必须为 8 位数字（如 20261201），当前输入: " + targetDateRaw);
             }
 
             LocalDate targetDate = LocalDate.parse(targetDateRaw, DateTimeFormatter.BASIC_ISO_DATE);
-            String orderMonthTable = targetDateRaw.substring(0, 6);               // 202612
-            String orderDaySheet = String.valueOf(targetDate.getDayOfMonth());    // 1
-            String formattedOrderDate = targetDate.format(DateTimeFormatter.ISO_LOCAL_DATE); // 2026-12-01
+            String yearMonth = targetDateRaw.substring(0, 6);
+            String prevYearMonth = targetDate.minusMonths(1).format(DateTimeFormatter.ofPattern("yyyyMM"));
+            String daySheet = String.valueOf(targetDate.getDayOfMonth());
+            String formattedOrderDate = targetDate.format(DateTimeFormatter.ISO_LOCAL_DATE);
 
-            String profitMonthTable = "利润表_" + orderMonthTable;                // 利润表_202612
-            String profitMainSheet = targetDate.getMonthValue() + "月利润明细";    // 12月利润明细
+            String shipmentMonthTable = "发货表_" + yearMonth;
+            String purchaseMonthTable = "采购表_" + yearMonth;
+            String prevPurchaseMonthTable = "采购表_" + prevYearMonth;
+            String profitMonthTable = "利润表_" + yearMonth;
+            String profitMainSheet = targetDate.getMonthValue() + "月利润明细";
 
             String storesJson = getRequiredEnv("OZON_STORES_JSON");
             String googleCredsJson = getRequiredEnv("GOOGLE_CREDENTIALS_JSON");
@@ -63,16 +68,39 @@ public class ProfitMainApp {
             OzonApiClient ozonClient = new OzonApiClient();
             GoogleSheetsRepository sheetsRepo = new GoogleSheetsRepository(googleCredsJson);
 
-            System.out.printf("开始生成单日利润表 | 目标日期: %s | 订单来源: [%s -> %s] | 写入目标: [%s -> %s]%n",
-                    formattedOrderDate, orderMonthTable, orderDaySheet, profitMonthTable, profitMainSheet);
+            System.out.printf("开始生成单日利润表 | 目标日期: %s | 发货来源: [%s -> %s] | 采购匹配: [%s] | 写入目标: [%s -> %s]%n",
+                    formattedOrderDate, shipmentMonthTable, daySheet, purchaseMonthTable, profitMonthTable, profitMainSheet);
 
-            String orderSpreadsheetId = sheetsRepo.findMonthlySpreadsheetId(orderMonthTable, folderId);
+            String shipmentSpreadsheetId = sheetsRepo.findMonthlySpreadsheetId(shipmentMonthTable, folderId);
+            String purchaseSpreadsheetId = sheetsRepo.findMonthlySpreadsheetId(purchaseMonthTable, folderId);
             String profitSpreadsheetId = sheetsRepo.findMonthlySpreadsheetId(profitMonthTable, folderId);
 
-            List<SourceOrderRow> sourceOrders = sheetsRepo.readDailyOrdersForProfit(orderSpreadsheetId, orderDaySheet);
-            if (sourceOrders.isEmpty()) {
-                System.out.println("该日订单表无任何数据，程序正常结束。");
+            List<ShipmentRow> shipments = sheetsRepo.readDailyShipments(shipmentSpreadsheetId, daySheet);
+            if (shipments.isEmpty()) {
+                System.out.println("该日发货表无任何数据，程序正常结束。");
                 return;
+            }
+
+            Map<String, PurchaseOrderMeta> purchaseIndex = sheetsRepo.loadPurchaseOrderIndex(purchaseSpreadsheetId);
+            String prevPurchaseSpreadsheetId = sheetsRepo.findSpreadsheetIdByNameOptional(prevPurchaseMonthTable, folderId);
+            if (prevPurchaseSpreadsheetId != null) {
+                Map<String, PurchaseOrderMeta> prevIndex = sheetsRepo.loadPurchaseOrderIndex(prevPurchaseSpreadsheetId);
+                for (Map.Entry<String, PurchaseOrderMeta> entry : prevIndex.entrySet()) {
+                    purchaseIndex.putIfAbsent(entry.getKey(), entry.getValue());
+                }
+            }
+
+            List<String> unmatchedPostings = new ArrayList<>();
+            for (ShipmentRow ship : shipments) {
+                if (!purchaseIndex.containsKey(ship.postingNumber)) {
+                    unmatchedPostings.add(ship.postingNumber);
+                }
+            }
+            if (!unmatchedPostings.isEmpty()) {
+                throw new IllegalStateException(String.format(
+                        "发货表中有 %d 个订单在采购表 [%s]（及上月采购表）中未匹配到记录，请核对单号是否录错或补录采购表！未匹配订单号: %s",
+                        unmatchedPostings.size(), purchaseMonthTable, String.join(", ", unmatchedPostings)
+                ));
             }
 
             int currentRowIndex = sheetsRepo.ensureProfitSheetReady(profitSpreadsheetId, profitMainSheet);
@@ -83,21 +111,26 @@ public class ProfitMainApp {
             int skippedDuplicateCount = 0;
             int unDeliveredCount = 0;
 
-            for (SourceOrderRow order : sourceOrders) {
-                if (existingPostings.contains(order.postingNumber)) {
+            for (ShipmentRow ship : shipments) {
+                if (existingPostings.contains(ship.postingNumber)) {
                     skippedDuplicateCount++;
                     continue;
                 }
 
-                StoreConfig store = storeMap.get(order.storeName);
+                PurchaseOrderMeta meta = purchaseIndex.get(ship.postingNumber);
+                String offerDisplay = (ship.offerIdDisplay != null && !ship.offerIdDisplay.isBlank())
+                        ? ship.offerIdDisplay : meta.offerIdDisplay;
+
+                StoreConfig store = storeMap.get(meta.storeName);
                 if (store == null) {
-                    System.err.printf("⚠️ 订单 [%s] 所属店铺 [%s] 未在 OZON_STORES_JSON 中配置，已跳过。%n",
-                            order.postingNumber, order.storeName);
-                    continue;
+                    throw new IllegalStateException(String.format(
+                            "订单 [%s] 在采购表中记录的所属商店 [%s] 未在 OZON_STORES_JSON 中配置，请检查店铺名称！",
+                            ship.postingNumber, meta.storeName
+                    ));
                 }
 
-                PostingStatusInfo statusInfo = ozonClient.fetchPostingStatus(store, order.postingNumber);
-                List<FinanceOperationItem> operations = ozonClient.fetchFinanceTransactionsByPosting(store, order.postingNumber);
+                PostingStatusInfo statusInfo = ozonClient.fetchPostingStatus(store, ship.postingNumber);
+                List<FinanceOperationItem> operations = ozonClient.fetchFinanceTransactionsByPosting(store, ship.postingNumber);
 
                 boolean hasSettlement = !operations.isEmpty();
                 boolean isDelivered = "delivered".equalsIgnoreCase(statusInfo.status);
@@ -105,14 +138,14 @@ public class ProfitMainApp {
                 if (!hasSettlement && !isDelivered) {
                     ProfitRowRecord abnormalRow = new ProfitRowRecord();
                     abnormalRow.orderDate = formattedOrderDate;
-                    abnormalRow.postingNumber = order.postingNumber;
-                    abnormalRow.offerIdDisplay = order.offerIdDisplay;
+                    abnormalRow.postingNumber = ship.postingNumber;
+                    abnormalRow.offerIdDisplay = offerDisplay;
                     abnormalRow.rowType = "异常-未签收";
-                    abnormalRow.purchaseCost = order.purchaseCost;
+                    abnormalRow.purchaseCost = meta.purchaseCost;
                     abnormalRow.itemTitle = "【未签收/待人工排查】";
                     abnormalRow.amount = BigDecimal.ZERO;
                     abnormalRow.netProfitFormula = "= -E" + currentRowIndex;
-                    abnormalRow.storeName = order.storeName;
+                    abnormalRow.storeName = meta.storeName;
                     abnormalRow.statusNote = "当前状态: " + statusInfo.status;
 
                     allRowsToAppend.add(abnormalRow);
@@ -139,25 +172,29 @@ public class ProfitMainApp {
 
                     if (op.saleCommission.compareTo(BigDecimal.ZERO) != 0) {
                         detailFeeRows.add(buildDetailRow(
-                                formattedOrderDate, order, "Ozon销售代理佣金", op.saleCommission, latestOpDate
+                                formattedOrderDate, ship.postingNumber, offerDisplay, meta.storeName,
+                                "Ozon销售代理佣金", op.saleCommission, latestOpDate
                         ));
                     }
 
                     if (op.deliveryCharge.compareTo(BigDecimal.ZERO) != 0) {
                         detailFeeRows.add(buildDetailRow(
-                                formattedOrderDate, order, "物流配送费用", op.deliveryCharge, latestOpDate
+                                formattedOrderDate, ship.postingNumber, offerDisplay, meta.storeName,
+                                "物流配送费用", op.deliveryCharge, latestOpDate
                         ));
                     }
                     if (op.returnDeliveryCharge.compareTo(BigDecimal.ZERO) != 0) {
                         detailFeeRows.add(buildDetailRow(
-                                formattedOrderDate, order, "退货物流费用", op.returnDeliveryCharge, latestOpDate
+                                formattedOrderDate, ship.postingNumber, offerDisplay, meta.storeName,
+                                "退货物流费用", op.returnDeliveryCharge, latestOpDate
                         ));
                     }
 
                     for (ServiceFeeItem srv : op.services) {
                         String cnName = translateServiceName(srv.name);
                         detailFeeRows.add(buildDetailRow(
-                                formattedOrderDate, order, cnName, srv.price, latestOpDate
+                                formattedOrderDate, ship.postingNumber, offerDisplay, meta.storeName,
+                                cnName, srv.price, latestOpDate
                         ));
                     }
 
@@ -170,7 +207,8 @@ public class ProfitMainApp {
                         String title = (op.operationTypeName != null && !op.operationTypeName.isBlank())
                                 ? op.operationTypeName : op.operationType;
                         detailFeeRows.add(buildDetailRow(
-                                formattedOrderDate, order, title, op.amount, latestOpDate
+                                formattedOrderDate, ship.postingNumber, offerDisplay, meta.storeName,
+                                title, op.amount, latestOpDate
                         ));
                     }
                 }
@@ -180,10 +218,10 @@ public class ProfitMainApp {
 
                 ProfitRowRecord mainRow = new ProfitRowRecord();
                 mainRow.orderDate = formattedOrderDate;
-                mainRow.postingNumber = order.postingNumber;
-                mainRow.offerIdDisplay = order.offerIdDisplay;
+                mainRow.postingNumber = ship.postingNumber;
+                mainRow.offerIdDisplay = offerDisplay;
                 mainRow.rowType = "主行-收入与汇总";
-                mainRow.purchaseCost = order.purchaseCost;
+                mainRow.purchaseCost = meta.purchaseCost;
                 mainRow.itemTitle = "商品销售收入";
                 mainRow.amount = totalSalesIncome;
                 if (detailCount > 0) {
@@ -193,7 +231,7 @@ public class ProfitMainApp {
                 } else {
                     mainRow.netProfitFormula = String.format("=G%d-E%d", mainRowNum, mainRowNum);
                 }
-                mainRow.storeName = order.storeName;
+                mainRow.storeName = meta.storeName;
                 mainRow.statusNote = latestOpDate;
 
                 allRowsToAppend.add(mainRow);
@@ -208,7 +246,7 @@ public class ProfitMainApp {
                 sheetsRepo.appendProfitRows(profitSpreadsheetId, profitMainSheet, allRowsToAppend);
             }
 
-            System.out.printf("✅ 单日利润表生成完成！处理订单数: %d（其中未签收异常单: %d），跳过已存在订单: %d，共写入行数: %d%n",
+            System.out.printf("✅ 单日利润表生成完成！处理发货订单数: %d（其中未签收异常单: %d），跳过已存在订单: %d，共写入行数: %d%n",
                     processedCount, unDeliveredCount, skippedDuplicateCount, allRowsToAppend.size());
 
         } catch (Exception e) {
@@ -218,17 +256,18 @@ public class ProfitMainApp {
         }
     }
 
-    private static ProfitRowRecord buildDetailRow(String orderDate, SourceOrderRow order, String title, BigDecimal amount, String note) {
+    private static ProfitRowRecord buildDetailRow(String orderDate, String postingNumber, String offerDisplay,
+                                                  String storeName, String title, BigDecimal amount, String note) {
         ProfitRowRecord detail = new ProfitRowRecord();
         detail.orderDate = orderDate;
-        detail.postingNumber = order.postingNumber;
-        detail.offerIdDisplay = order.offerIdDisplay;
+        detail.postingNumber = postingNumber;
+        detail.offerIdDisplay = offerDisplay;
         detail.rowType = "明细-平台扣费";
         detail.purchaseCost = null;
         detail.itemTitle = title;
         detail.amount = amount;
         detail.netProfitFormula = null;
-        detail.storeName = order.storeName;
+        detail.storeName = storeName;
         detail.statusNote = note;
         return detail;
     }
