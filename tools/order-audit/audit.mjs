@@ -1,5 +1,5 @@
 // Node.js 22+. Single-store, read-only FBS/rFBS posting audit.
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -98,7 +98,31 @@ export async function collect(spans, request) {
   return postings;
 }
 
-export function report(postings, spans, models) {
+export function profileFor(raw, name) {
+  if (!raw) return null;
+  let config;
+  try { config = JSON.parse(raw); } catch { throw new Error('Invalid audit profile JSON'); }
+  requireValid(config && typeof config.store==='string' && config.store.trim() &&
+    config.prefixes && typeof config.prefixes==='object' && !Array.isArray(config.prefixes),
+    'Invalid audit profile');
+  return name?.trim()===config.store.trim() ? config : null;
+}
+
+function ageFor(offer, model, profile) {
+  const code=offer.trim().toUpperCase();
+  const prefix=code.split('-')[0];
+  if (!code.startsWith(prefix+'-'+model+'-')) return '未分类';
+  const key=prefix+'-'+model;
+  const overrides=profile.overrides ?? {};
+  const label=Object.hasOwn(overrides,key) ? overrides[key] :
+    Object.hasOwn(profile.prefixes,prefix) ? profile.prefixes[prefix] : null;
+  return typeof label==='string' && label.trim() ? label.trim() : '未分类';
+}
+
+export function report(postings, spans, models, storeName, rawProfile) {
+  const profile=profileFor(rawProfile,storeName);
+  const levels=['model','color','size','sku'];
+  if(profile) levels.push('age');
   const parents = new Set([...postings.values()].map(p=>p.parent).filter(Boolean));
   const unmatched = new Set();
   const rows=[];
@@ -113,10 +137,13 @@ export function report(postings, spans, models) {
           continue;
         }
         requireValid(p.order,'Order number missing');
-        for (const level of ['model','color','size','sku']) {
-          const key=level==='model' ? variant.model :
+        const age=profile ? ageFor(offer,variant.model,profile) : undefined;
+        for (const level of levels) {
+          const key=level==='age' ? JSON.stringify(['age',age]) : level==='model' ? variant.model :
             JSON.stringify([level,variant.model,level==='sku'?offer:variant[level]]);
-          if(!groups.has(key)) groups.set(key,{period,level,model:variant.model,
+          if(!groups.has(key)) groups.set(key,{period,level,
+            ...(level==='age'?{age}:{model:variant.model}),
+            ...(level==='sku' && profile ? {age}:{}),
             ...(level==='sku'?{offer,color:variant.color,size:variant.size}:{}),
             ...(level==='color'||level==='size'?{[level]:variant[level]}:{}),
             orders:new Set(), parcels:new Set(),units:0, delivered:0,cancelled:0,other:0});
@@ -139,6 +166,12 @@ async function main() {
   const models=parseModels(list);
   const spans=windows(last);
   const store=selectStore(process.env.OZON_STORES_JSON,name);
+  let rawProfile=process.env.OZON_AUDIT_PROFILE_JSON;
+  if(!rawProfile) {
+    try { rawProfile=await readFile(new URL('./audit.private.json',import.meta.url),'utf8'); }
+    catch(e) { if(e.code!=='ENOENT') throw e; }
+  }
+  const profile=profileFor(rawProfile,store.name);
   const data=await collect(spans,async payload=>{
     for(let attempt=0;attempt<5;attempt++) {
       await pause(250*2**attempt);
@@ -153,7 +186,7 @@ async function main() {
   });
   const output={store:name,extractedAt:new Date().toISOString(),dateBasis:'in_process_at Europe/Moscow',
     periods:spans.map(([period,a,b])=>({period,from:new Date(a+msk).toISOString().slice(0,10),
-      through:new Date(b+msk-day).toISOString().slice(0,10)})),...report(data,spans,models)};
+      through:new Date(b+msk-day).toISOString().slice(0,10)})),...(profile?{category:profile.category}:{}),...report(data,spans,models,store.name,rawProfile)};
   const path=join(homedir(),'ozon-audit-'+last+'-'+Date.now()+'.json');
   await writeFile(path,JSON.stringify(output,null,2),{flag:'wx',mode:0o600});
   console.log('Report saved in home directory:',path);
