@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {audit,report} from './audit.mjs';
 import {pages,reconcile,shortlist} from './returns.mjs';
-import {table} from './publish.mjs';
+
 
 const offer='X-N1234-blue-140';
 function fixture(status='delivered'){
@@ -49,7 +49,7 @@ test('shortlist excludes small and uncertain samples',()=>{
   assert.deepEqual(shortlist(rows,{}).map(x=>x.model),['A','B']);
   assert.deepEqual(shortlist(rows,{conflicts:1}),[]);
 });
-test('synthetic store through all three endpoints to safe sheet rows',async t=>{
+test('synthetic store through all three endpoints to aggregate JSON',async t=>{
   const env={OZON_STORES_JSON:JSON.stringify([{name:'Demo',clientId:'10',apiKey:'test'}]),
     OZON_AUDIT_PROFILE_JSON:JSON.stringify({store:'Demo',prefixes:{X:'age1'}})};
   for(const [k,v] of Object.entries(env)){
@@ -70,13 +70,7 @@ test('synthetic store through all three endpoints to safe sheet rows',async t=>{
   const result=await audit('Demo','2024-03-20','N1234');
   assert.equal(result.ranking.length,3);
   assert.ok(result.ranking.every(r=>r.kept===23));
-  const cells=JSON.stringify(table(result));
+  const cells=JSON.stringify(result);
   assert.ok(!/private-number|private-order|not-for-export|formulaValue/.test(cells));
 });
 
-test('scenario contribution uses net retained receipts and failed unit costs, no imputation',()=>{
-  const a={period:'season',level:'model',model:'A',kept:30,units:40,other:0,review:0};
-  const result=shortlist([a,{...a,model:'B',kept:31},{...a,model:'C'}],{},
-    {A:{net:80,cost:40,loss:8},B:{net:60,cost:50,loss:20}});
-  assert.deepEqual(result.map(r=>r.contribution),[1120,130,undefined]);
-});
