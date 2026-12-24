@@ -209,6 +209,13 @@
       </button>
     </div>
 
+    <div class="section-card">
+      <div class="section-title">3. GRS 单店历史订单分析</div>
+      <p>按配置的店铺和款号统计。截止日默认莫斯科昨天，结果写入指定私有表格的新工作表。</p>
+      <div class="date-row"><input type="date" id="auditDate" aria-label="历史订单截止日期"></div>
+      <button id="auditBtn" class="btn-action" onclick="triggerAudit()"><span>生成单店选品报表</span></button>
+    </div>
+
     <div id="statusBox" class="status-box">
       <div id="statusTitle" class="status-title">准备就绪</div>
       <div id="statusDesc" style="color: #4b5563;"></div>
@@ -250,6 +257,13 @@
     const PROFIT_WORKFLOW = "generate-profit-report.yml";
     const BRANCH = "main";
     const STORAGE_KEY = "ozon_erp_gh_pat";
+
+    const auditBtn = document.getElementById("auditBtn");
+    async function triggerAudit() {
+      const through = document.getElementById("auditDate").value;
+      await dispatchAndPoll("single-store-audit.yml", through ? {through} : {}, auditBtn,
+        "正在统计历史订单...", "单店报表已生成，请查看私有表格");
+    }
 
     const syncBtn = document.getElementById("syncBtn");
     const profitBtn = document.getElementById("profitBtn");
@@ -296,6 +310,8 @@
     }
 
     function setButtonsBusy(busy, activeBtn, busyLabel) {
+      auditBtn.disabled = busy;
+      if (!busy) auditBtn.textContent = "生成单店选品报表";
       syncBtn.disabled = busy;
       profitBtn.disabled = busy;
       if (busy && activeBtn) {
@@ -355,7 +371,7 @@
         if (res.status === 401 || res.status === 403) {
           throw new Error("授权密钥无效或权限不足（需开启 Actions: Read and write 权限）。");
         }
-        if (res.status !== 204) {
+        if (res.status !== 204 && res.status !== 200) {
           const errText = await res.text();
           throw new Error(`触发失败 (HTTP ${res.status}): ${errText}`);
         }
@@ -363,7 +379,7 @@
         setButtonsBusy(true, activeBtn, runningText);
         const runsUrl = `https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${workflowFile}/runs?per_page=5`;
 
-        for (let i = 0; i < 40; i++) {
+        for (let i = 0; i < (activeBtn === auditBtn ? 700 : 40); i++) {
           await new Promise(r => setTimeout(r, 3000));
           const runRes = await fetch(runsUrl, { headers });
           if (!runRes.ok) continue;
