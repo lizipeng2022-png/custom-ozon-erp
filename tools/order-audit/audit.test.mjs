@@ -45,3 +45,24 @@ test('reject partial responses and unstable scans',async()=>{
   await assert.rejects(collect(spans,async()=>({postings:[p],has_next:true,cursor:'x'})));
   await assert.rejects(collect(spans,async()=>({postings:[p,{...p,status:'cancelled'}],has_next:false})));
 });
+
+test('variable prefix, ranges, compound color, legacy and invalid codes',()=>{
+  assert.deepEqual(classify('2Q-BT0001-light-blue-9-12M'),
+    {model:'BT0001',color:'LIGHT-BLUE',size:'9-12M'});
+  assert.equal(classify('XXP-0001-white-2-3Y').size,'2-3Y');
+  assert.equal(classify('2-Q-N1234-black-130'),null);
+  assert.equal(classify('2-N1234--130'),null);
+  assert.equal(classify('2-N1234-red'),null);
+});
+test('count each order once per level, flag exceptions',()=>{
+  const items=[['2Q-N1234-white-140',2],['1Z-N1234-White-130',1],
+    ['1Z-N1234-red-130',1],['1Z-N1234-red',2]];
+  const data=new Map([['a',{ts:Date.parse(ts),order:'x',status:'delivered',items}]]);
+  const r=report(data,spans,models);
+  const rows=r.rows.filter(x=>x.model==='N1234');
+  assert.equal(rows.find(x=>x.level==='model').orders,1);
+  assert.equal(rows.find(x=>x.level==='color'&&x.color==='WHITE').units,3);
+  assert.equal(rows.find(x=>x.level==='size'&&x.size==='130').units,2);
+  assert.equal(rows.filter(x=>x.level==='sku').length,3);
+  assert.deepEqual(r.unmatched,['1Z-N1234-red']);
+});
