@@ -1,3 +1,4 @@
+import {pages,reconcile,measures,shortlist} from './returns.mjs';
 // Node.js 22+. Single-store, read-only FBS/rFBS posting audit.
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
@@ -84,7 +85,8 @@ export async function collect(spans, request) {
           requireValid(item.offer_id?.trim() && Number.isSafeInteger(qty) && qty>0,'Invalid product line');
           return [item.offer_id.trim(),qty];
         }).sort();
-        const row = {ts, status:p.status, order:p.order_number, parent:p.parent_posting_number, items};
+        const skus=Object.fromEntries(p.products.filter(i=>i.sku).map(i=>[String(i.sku),i.offer_id.trim()]));
+        const row = {ts, skus, status:p.status, order:p.order_number, parent:p.parent_posting_number, items};
         const old = postings.get(p.posting_number);
         requireValid(!old || JSON.stringify(old)===JSON.stringify(row),'Posting changed during scan. Retry.');
         postings.set(p.posting_number,row);
@@ -151,6 +153,8 @@ export function report(postings, spans, models, storeName, rawProfile) {
           g.orders.add(p.order);
           g.parcels.add(id);
           g.units+=qty;
+          const line=p.lines?.get(offer);
+          if(line) for(const k of measures) g[k]=(g[k]??0)+line[k];
           g[p.status==='delivered'?'delivered':p.status==='cancelled'?'cancelled':'other']+=qty;
         }
       }
@@ -161,8 +165,7 @@ export function report(postings, spans, models, storeName, rawProfile) {
   return {rows,unmatched:[...unmatched],excludedParents:[...parents].filter(id=>postings.has(id)).length};
 }
 
-async function main() {
-  const [name,last,list]=process.argv.slice(2);
+export async function audit(name,last,list) {
   const models=parseModels(list);
   const spans=windows(last);
   const store=selectStore(process.env.OZON_STORES_JSON,name);
@@ -172,10 +175,10 @@ async function main() {
     catch(e) { if(e.code!=='ENOENT') throw e; }
   }
   const profile=profileFor(rawProfile,store.name);
-  const data=await collect(spans,async payload=>{
+  const request=path=>async payload=>{
     for(let attempt=0;attempt<5;attempt++) {
       await pause(250*2**attempt);
-      const res=await fetch('https://api-seller.ozon.ru/v4/posting/fbs/list',{
+      const res=await fetch('https://api-seller.ozon.ru'+path,{
         method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),
         headers:{'Client-Id':String(store.clientId).trim(),'Api-Key':store.apiKey.trim(),
           'Content-Type':'application/json'},body:JSON.stringify(payload)});
@@ -183,10 +186,25 @@ async function main() {
       if(res.status!==429 && res.status<500) throw new Error('Seller API HTTP '+res.status);
     }
     throw new Error('API unavailable. No report written.');
-  });
-  const output={store:name,extractedAt:new Date().toISOString(),dateBasis:'in_process_at Europe/Moscow',
+  };
+  const data=await collect(spans,request('/v4/posting/fbs/list'));
+  const returns=await pages(request('/v1/returns/list'));
+  const applications=await pages(request('/v2/returns/rfbs/list'),true);
+  const diagnostics=reconcile(data,returns,applications);
+  const output={diagnostics,store:name,extractedAt:new Date().toISOString(),dateBasis:'in_process_at Europe/Moscow',
     periods:spans.map(([period,a,b])=>({period,from:new Date(a+msk).toISOString().slice(0,10),
       through:new Date(b+msk-day).toISOString().slice(0,10)})),...(profile?{category:profile.category}:{}),...report(data,spans,models,store.name,rawProfile)};
+  const covered=new Set(output.rows.filter(r=>r.level==='model' &&
+    (r.full||r.partial||r.client||r.before)).map(r=>r.period));
+  output.ranking=output.unmatched.length || !returns.length ? [] :
+    shortlist(output.rows.filter(r=>covered.has(r.period)),diagnostics,profile?.economics);
+  output.returnSourceEmpty=!returns.length;
+  return output;
+}
+
+async function main() {
+  const output=await audit(...process.argv.slice(2));
+  const last=process.argv[3];
   const path=join(homedir(),'ozon-audit-'+last+'-'+Date.now()+'.json');
   await writeFile(path,JSON.stringify(output,null,2),{flag:'wx',mode:0o600});
   console.log('Report saved in home directory:',path);
