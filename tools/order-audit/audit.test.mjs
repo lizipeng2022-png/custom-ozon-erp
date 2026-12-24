@@ -66,3 +66,18 @@ test('count each order once per level, flag exceptions',()=>{
   assert.equal(rows.filter(x=>x.level==='sku').length,3);
   assert.deepEqual(r.unmatched,['1Z-N1234-red']);
 });
+
+test('age is store scoped, legacy overrides are exact, orders deduplicate across models',()=>{
+  const config=JSON.stringify({store:'A',prefixes:{Q:'young',R:'middle',S:'older'},
+    overrides:{'1-BX088':'middle'}});
+  const items=[['Q-N1234-white-9-12M',1],['R-N1234-red-140',2],
+    ['1-BX088-white-7Y',4],['1-N1234-white-8Y',8],['S-XXP-0001-blue-10Y',3]];
+  const data=new Map([['a',{ts:Date.parse(ts),order:'x',status:'delivered',items}]]);
+  const rows=report(data,spans,models,'A',config).rows;
+  const ages=rows.filter(r=>r.level==='age');
+  assert.deepEqual(ages.map(r=>r.units),[1,6,8,3]);
+  assert.equal(ages[1].orders,1);
+  assert.equal(rows.find(r=>r.level==='sku'&&r.offer===items[3][0]).age,'未分类');
+  for(const other of ['B','A2',undefined])
+    assert.deepEqual(report(data,spans,models,other,config),report(data,spans,models));
+});
