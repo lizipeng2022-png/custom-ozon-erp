@@ -84,22 +84,13 @@ export function reconcile(postings,returns,requests) {
 }
 
 // Prefer high retained volume with strong conservative yield. Not accounting profit.
-export function shortlist(rows,diagnostics,economics={}) {
+export function shortlist(rows,diagnostics) {
   const result=[];
   if(diagnostics.orphan || diagnostics.split || diagnostics.invalid || diagnostics.conflicts) return result;
   for(const r of rows) {
     if(r.level!=='model'||!r.units||r.review||r.units<20||r.other/r.units>0.1||!r.kept) continue;
-    const e=economics[r.model];
-    let value={};
-    if(e && [e.cost,e.net,e.loss].every(Number.isFinite) && e.cost>0 && e.loss>=0){
-      // net excludes procurement, loss is total incremental failed-unit cost.
-      const contribution=r.kept*(e.net-e.cost)-(r.units-r.kept)*e.loss;
-      value={contribution:Math.round(contribution*100)/100,
-        perOrdered:Math.round(contribution/r.units*100)/100};
-    }
-    result.push({period:r.period,model:r.model,kept:r.kept,units:r.units,...value,
+    result.push({period:r.period,model:r.model,kept:r.kept,units:r.units,
       yield:r.kept/r.units,score:r.kept*r.kept/r.units});
   }
-  return result.sort((a,b)=>a.period.localeCompare(b.period)||(a.contribution!=null && b.contribution!=null ? b.contribution-a.contribution :
-      Number(b.contribution!=null)-Number(a.contribution!=null)) || b.score-a.score||a.model.localeCompare(b.model));
+  return result.sort((a,b)=>a.period.localeCompare(b.period)||b.score-a.score||a.model.localeCompare(b.model));
 }
