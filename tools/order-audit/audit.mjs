@@ -197,7 +197,7 @@ export async function audit(name,last,list) {
   const covered=new Set(output.rows.filter(r=>r.level==='model' &&
     (r.full||r.partial||r.client||r.before)).map(r=>r.period));
   output.ranking=output.unmatched.length || !returns.length ? [] :
-    shortlist(output.rows.filter(r=>covered.has(r.period)),diagnostics,profile?.economics);
+    shortlist(output.rows.filter(r=>covered.has(r.period)),diagnostics);
   output.returnSourceEmpty=!returns.length;
   return output;
 }
