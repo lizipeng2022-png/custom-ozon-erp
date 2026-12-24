@@ -42,13 +42,22 @@ export function windows(last) {
 }
 
 export function classify(offer, models) {
-  // Preserve hyphenated models and age bands such as 9-12M.
-  const key = offer.toUpperCase().replace(/^1[ZDX]?-/,'');
-  const model = models.find(m=>key.startsWith(m+'-'));
-  if (!model) return null;
-  const variant = key.slice(model.length+1);
-  const match = /^(.+?)-(\d+(?:-\d+)?[MY]?)$/.exec(variant);
-  return { model, color:match?.[1] ?? '?', size:match?.[2] ?? '?' };
+  // Prefer the complete model immediately after the first segment.
+  // Also accept legacy unprefixed offers. Never search inside color/size.
+  const key = offer.trim().toUpperCase();
+  const pos = key.indexOf('-');
+  if (pos <= 0) return null;
+  const parts = [key.slice(pos+1), key];
+  for (const part of parts) {
+    const model = models.find(m=>part.startsWith(m+'-'));
+    if (!model) continue;
+    const match = /^(.+?)-(\d+(?:-\d+)?[MY]?)$/.exec(part.slice(model.length+1));
+    if (match && !match[1].split('-').some(x=>!x.trim())) {
+      return {model, color:match[1].trim(), size:match[2]};
+    }
+    return null;
+  }
+  return null;
 }
 
 export async function collect(spans, request) {
@@ -104,10 +113,12 @@ export function report(postings, spans, models) {
           continue;
         }
         requireValid(p.order,'Order number missing');
-        for (const level of ['model','sku']) {
-          const key=level==='model'?variant.model:offer;
+        for (const level of ['model','color','size','sku']) {
+          const key=level==='model' ? variant.model :
+            JSON.stringify([level,variant.model,level==='sku'?offer:variant[level]]);
           if(!groups.has(key)) groups.set(key,{period,level,model:variant.model,
             ...(level==='sku'?{offer,color:variant.color,size:variant.size}:{}),
+            ...(level==='color'||level==='size'?{[level]:variant[level]}:{}),
             orders:new Set(), parcels:new Set(),units:0, delivered:0,cancelled:0,other:0});
           const g=groups.get(key);
           g.orders.add(p.order);
