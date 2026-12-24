@@ -1,0 +1,31 @@
+name: Single store order audit
+on:
+  workflow_dispatch:
+    inputs:
+      through:
+        description: '莫斯科截止日期 YYYY-MM-DD（留空使用昨天）'
+        required: false
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: single-store-audit
+  cancel-in-progress: false
+jobs:
+  report:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test with synthetic orders
+        run: node --test tools/order-audit/*.test.mjs
+      - name: Create private summary
+        env:
+          THROUGH: ${{ inputs.through }}
+          OZON_STORES_JSON: ${{ secrets.OZON_STORES_JSON }}
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          OZON_AUDIT_PROFILE_JSON: ${{ secrets.OZON_AUDIT_PROFILE_JSON }}
+        run: node tools/order-audit/publish.mjs
